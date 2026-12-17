@@ -1258,6 +1258,27 @@ EOF
     run_podman rm -f -t0 $cid1
 }
 
+# Regression test for https://github.com/podman-container-tools/podman/issues/30545
+# bats test_tags=ci:parallel
+@test "podman run - publish port while connections are in TIME_WAIT" {
+    skip_if_rootless "ports are only reserved on the host as root"
+    myport=$(random_free_port)
+
+    # Serve one request on the host. httpd closes the connection first, so
+    # the server side stays in TIME_WAIT after the container is gone.
+    run_podman run -d --network host $IMAGE \
+               /bin/busybox-extras httpd -f -p 127.0.0.1:$myport
+    cid="$output"
+    wait_for_port 127.0.0.1 $myport
+    run -0 curl --max-time 3 -s -o /dev/null http://127.0.0.1:$myport/
+    run_podman rm -f -t0 $cid
+
+    run -0 ss -tanH state time-wait sport = $myport
+    assert "$output" != "" "connection on port $myport is in TIME_WAIT"
+
+    run_podman run --rm -p $myport:8080 $IMAGE true
+}
+
 # bats test_tags=ci:parallel
 @test "podman run - verify dual-stack port binds" {
     myport=$(random_free_port)

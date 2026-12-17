@@ -140,7 +140,7 @@ func bindPort(protocol, hostIP string, port uint16, isV6 bool, sctpWarning *bool
 			return nil, err
 		}
 
-		if err := unix.Bind(fd, sa); err != nil {
+		if err := bindSocket(fd, sockType, sa, forceListen); err != nil {
 			unix.Close(fd)
 			return nil, fmt.Errorf("cannot bind %s port %s: %w", protocol, net.JoinHostPort(hostIP, strconv.FormatUint(uint64(port), 10)), err)
 		}
@@ -198,12 +198,37 @@ func setupSocketOpts(fd, domain int, hostIP string) error {
 	return nil
 }
 
+// bindSocket binds fd to sa. bind() fails for a TCP port that still has
+// connections in TIME_WAIT unless SO_REUSEADDR is set on both sockets, so retry
+// with it. Unless the socket will listen, SO_REUSEADDR is cleared again after
+// bind(): two bound but not listening sockets with SO_REUSEADDR can share a
+// port, so leaving it set would let another reservation bind the same port.
+func bindSocket(fd, sockType int, sa unix.Sockaddr, listen bool) error {
+	err := unix.Bind(fd, sa)
+	if sockType != unix.SOCK_STREAM || !errors.Is(err, unix.EADDRINUSE) {
+		return err
+	}
+	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1) != nil {
+		return err
+	}
+	if err := unix.Bind(fd, sa); err != nil {
+		return err
+	}
+	if listen {
+		return nil
+	}
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 0); err != nil {
+		return fmt.Errorf("cannot unset SO_REUSEADDR: %w", err)
+	}
+	return nil
+}
+
 func bindPortV4Fallback(protocol string, sockType int, port uint16) (*os.File, error) {
 	fd, err := unix.Socket(unix.AF_INET, sockType|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("cannot create socket for %s port %d: %w", protocol, port, err)
 	}
-	if err := unix.Bind(fd, &unix.SockaddrInet4{Port: int(port)}); err != nil {
+	if err := bindSocket(fd, sockType, &unix.SockaddrInet4{Port: int(port)}, false); err != nil {
 		unix.Close(fd)
 		return nil, fmt.Errorf("cannot bind %s port %s: %w", protocol, net.JoinHostPort("", strconv.FormatUint(uint64(port), 10)), err)
 	}
